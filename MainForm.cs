@@ -6,8 +6,10 @@ namespace Base64Transfer;
 
 public class MainForm : Form
 {
-    private readonly TextBox txtIp = new() { Text = "127.0.0.1", Width = 120 };
+    private readonly TextBox txtIp = new() { Text = "127.0.0.1", Width = 115 };
     private readonly NumericUpDown numSendPort = NewPortBox();
+    private readonly Button btnScan = new() { Text = "Quét LAN", AutoSize = true };
+    private readonly ComboBox cboDevices = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 210 };
     private readonly Button btnChoose = new() { Text = "Chọn file...", AutoSize = true };
     private readonly Button btnSend = new() { Text = "Gửi", AutoSize = true, Enabled = false };
     private readonly PictureBox picSend = NewPictureBox();
@@ -19,11 +21,11 @@ public class MainForm : Form
     private readonly TextBox txtHex = NewReadOnlyBox();
     private readonly TextBox txtLog = NewReadOnlyBox();
 
-    private string? selectedFile;
+    private string[] selectedFiles = [];
     private TcpListener? listener;
     private CancellationTokenSource? listenCts;
 
-    private const int HexPreviewBytes = 512; // chỉ hiện 512 byte đầu cho nhẹ
+    private const int HexPreviewBytes = 512;
 
     private const string FileFilter =
         "Tất cả file|*.*" +
@@ -35,14 +37,23 @@ public class MainForm : Form
     public MainForm()
     {
         Text = "Truyền file nhị phân qua LAN";
-        Size = new Size(1000, 700);
+        Size = new Size(1050, 720);
         StartPosition = FormStartPosition.CenterScreen;
 
-        var sendBar = NewBar(new Label { Text = "IP nhận:", AutoSize = true, Anchor = AnchorStyles.Left },
-                             txtIp, new Label { Text = "Port:", AutoSize = true, Anchor = AnchorStyles.Left },
-                             numSendPort, btnChoose, btnSend);
-        var receiveBar = NewBar(new Label { Text = "Port:", AutoSize = true, Anchor = AnchorStyles.Left },
-                                numListenPort, btnListen);
+        var sendBar = NewBar(
+            new Label { Text = "IP nhận:", AutoSize = true, Anchor = AnchorStyles.Left },
+            txtIp,
+            new Label { Text = "Port:", AutoSize = true, Anchor = AnchorStyles.Left },
+            numSendPort,
+            btnScan,
+            cboDevices,
+            btnChoose,
+            btnSend);
+
+        var receiveBar = NewBar(
+            new Label { Text = "Port:", AutoSize = true, Anchor = AnchorStyles.Left },
+            numListenPort,
+            btnListen);
 
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, Padding = new Padding(6) };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
@@ -55,36 +66,65 @@ public class MainForm : Form
         layout.Controls.Add(NewGroup("Nhật ký", txtLog), 1, 1);
         Controls.Add(layout);
 
-        btnChoose.Click += (_, _) => ChooseFile();
-        btnSend.Click += async (_, _) => await SendFileAsync();
+        btnScan.Click += async (_, _) => await ScanLanAsync();
+        cboDevices.SelectedIndexChanged += (_, _) => SelectDevice();
+        btnChoose.Click += (_, _) => ChooseFiles();
+        btnSend.Click += async (_, _) => await SendFilesAsync();
         btnListen.Click += (_, _) => ToggleListening();
         FormClosing += (_, _) => StopListening();
     }
 
-
-    private void ChooseFile()
+    private async Task ScanLanAsync()
     {
-        using var dialog = new OpenFileDialog { Filter = FileFilter };
-        if (dialog.ShowDialog() != DialogResult.OK) return;
+        btnScan.Enabled = false;
+        cboDevices.Items.Clear();
+        Log("Đang quét LAN...");
 
-        selectedFile = dialog.FileName;
-        byte[] bytes = File.ReadAllBytes(selectedFile);
-        ShowFile(picSend, bytes);
-        btnSend.Enabled = true;
-        Log($"Đã chọn: {selectedFile} ({bytes.Length:N0} bytes)");
+        var devices = await LanDiscovery.ScanAsync();
+        foreach (var d in devices) cboDevices.Items.Add(d);
+
+        if (devices.Count == 0)
+        {
+            Log("Không tìm thấy máy nào.");
+        }
+        else
+        {
+            Log($"Tìm thấy {devices.Count} máy: {string.Join(", ", devices)}");
+            cboDevices.SelectedIndex = 0;
+        }
+        btnScan.Enabled = true;
     }
 
-    private async Task SendFileAsync()
+    private void SelectDevice()
     {
-        if (selectedFile is null) return;
+        if (cboDevices.SelectedItem is not DeviceInfo d) return;
+        txtIp.Text = d.Ip;
+        numSendPort.Value = Math.Clamp(d.Port, numSendPort.Minimum, numSendPort.Maximum);
+    }
+
+    private void ChooseFiles()
+    {
+        using var dialog = new OpenFileDialog { Filter = FileFilter, Multiselect = true };
+        if (dialog.ShowDialog() != DialogResult.OK) return;
+
+        selectedFiles = dialog.FileNames;
+        ShowFile(picSend, File.ReadAllBytes(selectedFiles[0]));
+        btnSend.Enabled = true;
+        btnSend.Text = $"Gửi ({selectedFiles.Length} file)";
+        Log($"Đã chọn {selectedFiles.Length} file: {string.Join(", ", selectedFiles.Select(Path.GetFileName))}");
+    }
+
+    private async Task SendFilesAsync()
+    {
+        if (selectedFiles.Length == 0) return;
         btnSend.Enabled = false;
         try
         {
-            byte[] fileBytes = await File.ReadAllBytesAsync(selectedFile);
-            byte[] packet = FileProtocol.Encode(selectedFile, fileBytes);
-            await FileProtocol.SendAsync(txtIp.Text.Trim(), (int)numSendPort.Value, packet);
-            Log($"Đã gửi {packet.Length:N0} bytes (file {fileBytes.Length:N0} + tên file) " +
-                $"tới {txtIp.Text}:{numSendPort.Value}");
+            string host = txtIp.Text.Trim();
+            int port = (int)numSendPort.Value;
+            await FileProtocol.SendFilesAsync(host, port, selectedFiles,
+                info => BeginInvoke(() => Log($"Đã gửi: {info}")));
+            Log($"Xong! Đã gửi {selectedFiles.Length} file tới {host}:{port}");
         }
         catch (Exception ex)
         {
@@ -95,7 +135,6 @@ public class MainForm : Form
             btnSend.Enabled = true;
         }
     }
-
 
     private void ToggleListening()
     {
@@ -108,7 +147,7 @@ public class MainForm : Form
         int port = (int)numListenPort.Value;
         try
         {
-            listener = new TcpListener(IPAddress.Any, port); // Any = nghe trên mọi card mạng
+            listener = new TcpListener(IPAddress.Any, port);
             listener.Start();
         }
         catch (Exception ex)
@@ -121,7 +160,9 @@ public class MainForm : Form
         listenCts = new CancellationTokenSource();
         btnListen.Text = "Dừng nhận";
         numListenPort.Enabled = false;
-        Log($"Đang nghe ở cổng {port}... (IP máy này: {string.Join(", ", LocalIPv4())})");
+        Log($"Đang nghe TCP:{port} & UDP:{LanDiscovery.Port} (IP: {string.Join(", ", LocalIPv4())})");
+
+        _ = RespondUdpAsync(port, listenCts.Token);
 
         try
         {
@@ -132,32 +173,43 @@ public class MainForm : Form
                 await HandleClientAsync(client);
             }
         }
-        catch (OperationCanceledException) { /* người dùng bấm Dừng */ }
+        catch (OperationCanceledException) { }
         catch (Exception ex) { Log("LỖI nhận: " + ex.Message); }
-        finally
-        {
-            StopListening();
-        }
+        finally { StopListening(); }
+    }
+
+    private async Task RespondUdpAsync(int tcpPort, CancellationToken ct)
+    {
+        try { await LanDiscovery.RespondAsync(tcpPort, ct); }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Log("LỖI UDP: " + ex.Message); }
     }
 
     private async Task HandleClientAsync(TcpClient client)
     {
         try
         {
-            byte[] packet = await FileProtocol.ReceiveAllAsync(client);
-            var (fileName, fileBytes) = FileProtocol.Decode(packet);
-
+            var files = await FileProtocol.ReceiveFilesAsync(client);
             string folder = Path.Combine(AppContext.BaseDirectory, "Received");
             Directory.CreateDirectory(folder);
-            string savePath = Path.Combine(folder, fileName);
-            await File.WriteAllBytesAsync(savePath, fileBytes);
 
-            Log($"Nhận {packet.Length:N0} bytes -> file {fileBytes.Length:N0} bytes, lưu: {savePath}");
-            ShowFile(picReceive, fileBytes);
+            foreach (var f in files)
+            {
+                if (!f.IsValid)
+                {
+                    Log($"SAI SHA-256: {f.Name} ({f.Hash}) -> bỏ qua!");
+                    continue;
+                }
+
+                string savePath = Path.Combine(folder, f.Name);
+                await File.WriteAllBytesAsync(savePath, f.Bytes);
+                Log($"Nhận OK: {f.Name} ({f.Bytes.Length:N0} bytes) | SHA-256: {f.Hash} -> {savePath}");
+                ShowFile(picReceive, f.Bytes);
+            }
         }
         catch (Exception ex)
         {
-            Log("LỖI xử lý gói tin: " + ex.Message);
+            Log("LỖI nhận file: " + ex.Message);
         }
     }
 
@@ -170,8 +222,6 @@ public class MainForm : Form
         numListenPort.Enabled = true;
     }
 
-
-    /// <summary>Hiện hex của file; nếu là ảnh thì hiện thêm ảnh.</summary>
     private void ShowFile(PictureBox box, byte[] bytes)
     {
         txtHex.Text = ToHex(bytes);
@@ -182,15 +232,11 @@ public class MainForm : Form
         {
             using var ms = new MemoryStream(bytes);
             using var img = Image.FromStream(ms);
-            box.Image = new Bitmap(img); // copy để không phụ thuộc vào stream đã đóng
+            box.Image = new Bitmap(img);
         }
-        catch (ArgumentException)
-        {
-            // không phải ảnh -> chỉ hiện hex
-        }
+        catch (ArgumentException) { }
     }
 
-    /// <summary>Mỗi dòng 16 byte, mỗi byte 2 chữ số hex. VD: 89 50 4E 47 ... (đầu file PNG)</summary>
     private static string ToHex(byte[] bytes)
     {
         int count = Math.Min(bytes.Length, HexPreviewBytes);
@@ -235,8 +281,8 @@ public class MainForm : Form
     private static GroupBox NewGroup(string title, Control fill, Control? top = null)
     {
         var group = new GroupBox { Text = title, Dock = DockStyle.Fill };
-        group.Controls.Add(fill);           // Fill thêm trước...
-        if (top is not null) group.Controls.Add(top); // ...Top thêm sau để nằm trên cùng
+        group.Controls.Add(fill);
+        if (top is not null) group.Controls.Add(top);
         return group;
     }
 }

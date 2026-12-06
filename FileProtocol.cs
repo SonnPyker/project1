@@ -1,60 +1,59 @@
 using System.Net.Sockets;
-using System.Text;
+using System.Security.Cryptography;
 
 namespace Base64Transfer;
 
-/// <summary>
-/// Gói tin nhị phân đơn giản:
-///     [tên file (UTF-8)] [\n] [bytes gốc của file]
-/// Bên gửi đóng kết nối => bên nhận biết là đã hết dữ liệu.
-/// </summary>
+public record ReceivedFile(string Name, byte[] Bytes, string Hash, bool IsValid);
+
 public static class FileProtocol
 {
-    private const byte NewLine = (byte)'\n';
-
-    /// <summary>Ghép tên file + '\n' + nội dung thành 1 mảng byte.</summary>
-    public static byte[] Encode(string filePath, byte[] fileBytes)
-    {
-        byte[] name = Encoding.UTF8.GetBytes(Path.GetFileName(filePath));
-
-        byte[] packet = new byte[name.Length + 1 + fileBytes.Length];
-        name.CopyTo(packet, 0);                       // phần 1: tên file
-        packet[name.Length] = NewLine;                // phần 2: dấu phân cách
-        fileBytes.CopyTo(packet, name.Length + 1);    // phần 3: bytes gốc, giữ nguyên
-        return packet;
-    }
-
-    /// <summary>Tìm '\n' đầu tiên: trước nó là tên file, sau nó là nội dung.</summary>
-    public static (string FileName, byte[] FileBytes) Decode(byte[] packet)
-    {
-        int pos = -1;
-        for (int i = 0; i < packet.Length; i++)
+    public static Task SendFilesAsync(string host, int port, string[] filePaths, Action<string>? onSent = null) =>
+        Task.Run(() =>
         {
-            if (packet[i] == NewLine) { pos = i; break; }
-        }
-        if (pos < 0) throw new InvalidDataException("Gói tin thiếu ký tự xuống dòng.");
+            using var client = new TcpClient(host, port);
+            using var writer = new BinaryWriter(client.GetStream());
 
-        string fileName = Path.GetFileName(Encoding.UTF8.GetString(packet, 0, pos)); // bỏ đường dẫn, chặn "../"
+            writer.Write(filePaths.Length);
+            foreach (string path in filePaths)
+            {
+                string name = Path.GetFileName(path);
+                byte[] data = File.ReadAllBytes(path);
+                byte[] hash = SHA256.HashData(data);
 
-        byte[] fileBytes = new byte[packet.Length - pos - 1];
-        Array.Copy(packet, pos + 1, fileBytes, 0, fileBytes.Length);
-        return (fileName, fileBytes);
-    }
+                writer.Write(name);
+                writer.Write(data.Length);
+                writer.Write(hash);
+                writer.Write(data);
 
-    public static async Task SendAsync(string host, int port, byte[] packet)
-    {
-        using var client = new TcpClient();
-        await client.ConnectAsync(host, port);
-        using NetworkStream stream = client.GetStream();
-        await stream.WriteAsync(packet);
-    } // ra khỏi khối using => đóng kết nối => bên nhận biết đã hết
+                onSent?.Invoke($"{name} ({data.Length:N0} bytes) | SHA-256: {Convert.ToHexString(hash)}");
+            }
+        });
 
-    /// <summary>Đọc đến khi bên gửi đóng kết nối.</summary>
-    public static async Task<byte[]> ReceiveAllAsync(TcpClient client)
-    {
-        using NetworkStream stream = client.GetStream();
-        using var buffer = new MemoryStream();
-        await stream.CopyToAsync(buffer);
-        return buffer.ToArray();
-    }
+    public static Task<List<ReceivedFile>> ReceiveFilesAsync(TcpClient client) =>
+        Task.Run(() =>
+        {
+            var files = new List<ReceivedFile>();
+            using var stream = client.GetStream();
+            using var reader = new BinaryReader(stream);
+
+            int count = reader.ReadInt32();
+            for (int i = 0; i < count; i++)
+            {
+                string name = Path.GetFileName(reader.ReadString());
+                int size = reader.ReadInt32();
+                if (size < 0) throw new InvalidDataException("Kích thước file không hợp lệ.");
+
+                byte[] expectedHash = new byte[32];
+                stream.ReadExactly(expectedHash);
+
+                byte[] data = new byte[size];
+                stream.ReadExactly(data);
+
+                byte[] actualHash = SHA256.HashData(data);
+                bool isValid = actualHash.SequenceEqual(expectedHash);
+
+                files.Add(new ReceivedFile(name, data, Convert.ToHexString(actualHash), isValid));
+            }
+            return files;
+        });
 }

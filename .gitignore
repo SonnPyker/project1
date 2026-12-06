@@ -1,0 +1,5 @@
+# File nhận được khi chạy app
+**/Received/
+# Thư mục sinh ra khi build
+bin/
+obj/
