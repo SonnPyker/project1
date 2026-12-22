@@ -11,17 +11,18 @@ public class MainForm : Form
     private readonly Button btnScan = new() { Text = "Quét LAN", AutoSize = true };
     private readonly ComboBox cboDevices = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 210 };
     private readonly Button btnChoose = new() { Text = "Chọn file...", AutoSize = true };
+    private readonly Button btnClear = new() { Text = "Xóa", AutoSize = true, Enabled = false };
     private readonly Button btnSend = new() { Text = "Gửi", AutoSize = true, Enabled = false };
-    private readonly PictureBox picSend = NewPictureBox();
+    private readonly ListBox lstSend = NewListBox();
 
     private readonly NumericUpDown numListenPort = NewPortBox();
     private readonly Button btnListen = new() { Text = "Bắt đầu nhận", AutoSize = true };
-    private readonly PictureBox picReceive = NewPictureBox();
+    private readonly ListBox lstReceive = NewListBox();
 
     private readonly TextBox txtHex = NewReadOnlyBox();
     private readonly TextBox txtLog = NewReadOnlyBox();
 
-    private string[] selectedFiles = [];
+    private readonly List<string> selectedFiles = [];
     private TcpListener? listener;
     private CancellationTokenSource? listenCts;
 
@@ -48,6 +49,7 @@ public class MainForm : Form
             btnScan,
             cboDevices,
             btnChoose,
+            btnClear,
             btnSend);
 
         var receiveBar = NewBar(
@@ -60,8 +62,8 @@ public class MainForm : Form
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 60));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
-        layout.Controls.Add(NewGroup("GỬI", picSend, sendBar), 0, 0);
-        layout.Controls.Add(NewGroup("NHẬN", picReceive, receiveBar), 1, 0);
+        layout.Controls.Add(NewGroup("GỬI (danh sách file đã chọn)", lstSend, sendBar), 0, 0);
+        layout.Controls.Add(NewGroup("NHẬN (file đã nhận hợp lệ)", lstReceive, receiveBar), 1, 0);
         layout.Controls.Add(NewGroup($"Bytes của file dạng hex ({HexPreviewBytes} byte đầu)", txtHex), 0, 1);
         layout.Controls.Add(NewGroup("Nhật ký", txtLog), 1, 1);
         Controls.Add(layout);
@@ -69,6 +71,7 @@ public class MainForm : Form
         btnScan.Click += async (_, _) => await ScanLanAsync();
         cboDevices.SelectedIndexChanged += (_, _) => SelectDevice();
         btnChoose.Click += (_, _) => ChooseFiles();
+        btnClear.Click += (_, _) => ClearFiles();
         btnSend.Click += async (_, _) => await SendFilesAsync();
         btnListen.Click += (_, _) => ToggleListening();
         FormClosing += (_, _) => StopListening();
@@ -107,24 +110,47 @@ public class MainForm : Form
         using var dialog = new OpenFileDialog { Filter = FileFilter, Multiselect = true };
         if (dialog.ShowDialog() != DialogResult.OK) return;
 
-        selectedFiles = dialog.FileNames;
-        ShowFile(picSend, File.ReadAllBytes(selectedFiles[0]));
-        btnSend.Enabled = true;
-        btnSend.Text = $"Gửi ({selectedFiles.Length} file)";
-        Log($"Đã chọn {selectedFiles.Length} file: {string.Join(", ", selectedFiles.Select(Path.GetFileName))}");
+        int added = 0;
+        foreach (string file in dialog.FileNames)
+        {
+            if (!selectedFiles.Contains(file))
+            {
+                selectedFiles.Add(file);
+                lstSend.Items.Add(Path.GetFileName(file));
+                added++;
+            }
+        }
+
+        if (selectedFiles.Count > 0)
+        {
+            txtHex.Text = ToHex(File.ReadAllBytes(selectedFiles[^1]));
+            btnSend.Enabled = true;
+            btnClear.Enabled = true;
+            btnSend.Text = $"Gửi ({selectedFiles.Count} file)";
+        }
+        Log($"Đã thêm {added} file (tổng {selectedFiles.Count} file).");
+    }
+
+    private void ClearFiles()
+    {
+        selectedFiles.Clear();
+        lstSend.Items.Clear();
+        btnSend.Enabled = false;
+        btnClear.Enabled = false;
+        btnSend.Text = "Gửi";
     }
 
     private async Task SendFilesAsync()
     {
-        if (selectedFiles.Length == 0) return;
+        if (selectedFiles.Count == 0) return;
         btnSend.Enabled = false;
         try
         {
             string host = txtIp.Text.Trim();
             int port = (int)numSendPort.Value;
-            await FileProtocol.SendFilesAsync(host, port, selectedFiles,
+            await FileProtocol.SendFilesAsync(host, port, selectedFiles.ToArray(),
                 info => BeginInvoke(() => Log($"Đã gửi: {info}")));
-            Log($"Xong! Đã gửi {selectedFiles.Length} file tới {host}:{port}");
+            Log($"Xong! Đã gửi {selectedFiles.Count} file tới {host}:{port}");
         }
         catch (Exception ex)
         {
@@ -132,7 +158,7 @@ public class MainForm : Form
         }
         finally
         {
-            btnSend.Enabled = true;
+            btnSend.Enabled = selectedFiles.Count > 0;
         }
     }
 
@@ -204,7 +230,8 @@ public class MainForm : Form
                 string savePath = Path.Combine(folder, f.Name);
                 await File.WriteAllBytesAsync(savePath, f.Bytes);
                 Log($"Nhận OK: {f.Name} ({f.Bytes.Length:N0} bytes) | SHA-256: {f.Hash} -> {savePath}");
-                ShowFile(picReceive, f.Bytes);
+                lstReceive.Items.Add(f.Name);
+                txtHex.Text = ToHex(f.Bytes);
             }
         }
         catch (Exception ex)
@@ -220,21 +247,6 @@ public class MainForm : Form
         listener = null;
         btnListen.Text = "Bắt đầu nhận";
         numListenPort.Enabled = true;
-    }
-
-    private void ShowFile(PictureBox box, byte[] bytes)
-    {
-        txtHex.Text = ToHex(bytes);
-
-        box.Image?.Dispose();
-        box.Image = null;
-        try
-        {
-            using var ms = new MemoryStream(bytes);
-            using var img = Image.FromStream(ms);
-            box.Image = new Bitmap(img);
-        }
-        catch (ArgumentException) { }
     }
 
     private static string ToHex(byte[] bytes)
@@ -260,9 +272,9 @@ public class MainForm : Form
 
     private static NumericUpDown NewPortBox() => new() { Minimum = 1, Maximum = 65535, Value = 5000, Width = 70 };
 
-    private static PictureBox NewPictureBox() => new()
+    private static ListBox NewListBox() => new()
     {
-        Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.FixedSingle
+        Dock = DockStyle.Fill, IntegralHeight = false, Font = new Font("Segoe UI", 10)
     };
 
     private static TextBox NewReadOnlyBox() => new()
